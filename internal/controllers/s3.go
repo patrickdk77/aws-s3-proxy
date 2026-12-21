@@ -63,9 +63,11 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 	}
 
 	objectOptions := service.S3ObjectOptions{}
+	ifMatch := joinValues(r.Header.Values("If-Match"))
+	ifNoneMatch := joinValues(r.Header.Values("If-None-Match"))
 	// If-Match header
-	if candidate := r.Header.Get("If-Match"); !typeutils.IsZero(candidate) {
-		objectOptions.IfMatch = aws.String(candidate)
+	if !typeutils.IsZero(ifMatch) {
+		objectOptions.IfMatch = aws.String(ifMatch)
 	}
 	// If-Modified-Since header
 	if candidate := r.Header.Get("If-Modified-Since"); !typeutils.IsZero(candidate) {
@@ -74,8 +76,8 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// If-None-Match header
-	if candidate := r.Header.Get("If-None-Match"); !typeutils.IsZero(candidate) {
-		objectOptions.IfNoneMatch = aws.String(candidate)
+	if !typeutils.IsZero(ifNoneMatch) {
+		objectOptions.IfNoneMatch = aws.String(ifNoneMatch)
 	}
 	// If-Unmodified-Since header
 	if candidate := r.Header.Get("If-Unmodified-Since"); !typeutils.IsZero(candidate) {
@@ -84,9 +86,12 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Range header
-	if candidate := r.Header.Get("Range"); !typeutils.IsZero(candidate) {
+	if candidate := r.Header.Get("Range"); !typeutils.IsZero(candidate) &&
+		r.Header.Get("If-Range") == "" {
 		objectOptions.Range = aws.String(candidate)
 	}
+	conditional := ifMatch != "" || r.Header.Get("If-Modified-Since") != "" ||
+		ifNoneMatch != "" || r.Header.Get("If-Unmodified-Since") != ""
 
 	client := NewClientFunc(r.Context(), aws.String(config.Config.AwsRegion))
 
@@ -102,7 +107,7 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 		path = aws.ToString(replaced) + path[end:]
 	}
 
-	if c.CacheSize > 0 && c.CacheTTL > 0 && objectOptions.Range == nil {
+	if c.CacheSize > 0 && c.CacheTTL > 0 {
 		cacheOnce.Do(func() {
 			httpCache = ccache.New(ccache.Configure[cachedResponse]().MaxSize(c.CacheSize))
 		})
@@ -111,6 +116,10 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 	// Ends with / -> listing or index.html
 	if strings.HasSuffix(path, "/") {
 		if c.DirectoryListing {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+				return
+			}
 			cacheKey := "IndexCache:=" + c.S3KeyPrefix + path
 			var item *ccache.Item[cachedResponse]
 			if httpCache != nil {
@@ -152,7 +161,7 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 		path += c.IndexDocument
 	}
 
-	useCache := httpCache != nil && objectOptions.Range == nil
+	useCache := httpCache != nil && objectOptions.Range == nil && !conditional
 
 	switch r.Method {
 	case "GET":
@@ -179,15 +188,16 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 				code, message := toHTTPError(err)
 				key, ok := spaIndex(path, code)
 				if !ok {
-					http.Error(w, message, code)
+					writeS3Error(w, err, code, message)
 					return
 				}
 				var ierr error
 				obj, ierr = client.S3get(r.Context(),
 					c.S3Bucket, key, objectOptions)
+				metrics.UpdateS3Reads(ierr, metrics.GetObjectAction, metrics.ProxySource)
 				if ierr != nil {
 					code, msg := toHTTPError(ierr)
-					http.Error(w, msg, code)
+					writeS3Error(w, ierr, code, msg)
 					return
 				}
 			}
@@ -203,7 +213,9 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 		setHeadersFromAwsResponse(w, obj, c.HTTPCacheControl, c.HTTPExpires)
 		w.WriteHeader(determineHTTPStatus(obj.ContentRange,
 			obj.ContentLength))
-		_, _ = io.Copy(w, obj.Body) // nolint
+		if _, err := io.Copy(w, obj.Body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	case "HEAD":
 		// Head a S3 object
 		var obj interface{}
@@ -220,20 +232,21 @@ func AwsS3(w http.ResponseWriter, r *http.Request) {
 			obj = val.GetObjectOutput
 		} else {
 			obj, err = client.S3head(r.Context(), c.S3Bucket, c.S3KeyPrefix+path, objectOptions)
-			// metrics.UpdateS3Reads(err, metrics.GetObjectAction, metrics.ProxySource)
+			metrics.UpdateS3Reads(err, metrics.HeadObjectAction, metrics.ProxySource)
 			if err != nil {
 				code, message := toHTTPError(err)
 				key, ok := spaIndex(path, code)
 				if !ok {
-					http.Error(w, message, code)
+					writeS3Error(w, err, code, message)
 					return
 				}
 				var ierr error
 				obj, ierr = client.S3head(r.Context(),
 					c.S3Bucket, key, objectOptions)
+				metrics.UpdateS3Reads(ierr, metrics.HeadObjectAction, metrics.ProxySource)
 				if ierr != nil {
 					code, msg := toHTTPError(ierr)
-					http.Error(w, msg, code)
+					writeS3Error(w, ierr, code, msg)
 					return
 				}
 			}
@@ -410,8 +423,7 @@ func setHeadersFromAwsResponse(w http.ResponseWriter, obj interface{}, httpCache
 	if len(w.Header().Get("Location")) > 0 {
 		l, err := url.Parse(w.Header().Get("Location"))
 		if err == nil && strings.Contains(l.Host, config.Config.S3Bucket) {
-			path := l.RequestURI()
-			setStrHeader(w, "Location", &path)
+			w.Header().Set("Location", l.RequestURI())
 		}
 	}
 }
@@ -423,7 +435,7 @@ func setStrHeader(w http.ResponseWriter, key string, value *string) {
 }
 
 func setIntHeader(w http.ResponseWriter, key string, value *int64) {
-	if value != nil && *value > 0 {
+	if value != nil && *value >= 0 {
 		w.Header().Add(key, strconv.FormatInt(*value, 10))
 	}
 }
@@ -496,7 +508,7 @@ func convertToMaps(s3output *s3.ListObjectsV2Output, prefix string) s3objects {
 		if len(candidate) == 0 {
 			continue
 		}
-		candidates = append(candidates, s3item{candidate, *obj.Size, *obj.LastModified})
+		candidates = append(candidates, s3item{candidate, aws.ToInt64(obj.Size), aws.ToTime(obj.LastModified)})
 	}
 	// Sort
 	sort.Sort(candidates)
@@ -563,4 +575,14 @@ func anchor(name string) string {
 	href := (&url.URL{Path: name}).String()
 	return `<a href="` + html.EscapeString(href) + `">` +
 		html.EscapeString(name) + "</a>"
+}
+
+func joinValues(values []string) string {
+	kept := values[:0:0]
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			kept = append(kept, v)
+		}
+	}
+	return strings.Join(kept, ", ")
 }

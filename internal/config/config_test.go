@@ -2,10 +2,10 @@ package config
 
 import (
 	"net"
-	"os"
 	"testing"
 	"time"
 
+	"github.com/patrickdk77/aws-s3-proxy/internal/logwriter"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -64,52 +64,66 @@ func TestConfigDefaults(t *testing.T) {
 }
 
 func TestChangeDefaults(t *testing.T) {
-	os.Setenv("DIRECTORY_LISTINGS", "1")
-	os.Setenv("ACCESS_LOG", "True")
-	os.Setenv("CONTENT_ENCODING", "f")
-	os.Setenv("CORS_MAX_AGE", "0")
-	os.Setenv("GET_ALL_PAGES_IN_DIR", "TRUE")
-	os.Setenv("MAX_IDLE_CONNECTIONS", "0")
-	os.Setenv("IDLE_CONNECTION_TIMEOUT", "60")
-	os.Setenv("DISABLE_COMPRESSION", "FALSE")
-	os.Setenv("HEALTHCHECK_PATH", "/healthz")
-	os.Setenv("METRICS_PATH", "/metrics")
-	os.Setenv("VERSION_PATH", "/version")
-	os.Setenv("INSECURE_TLS", "t")
-	os.Setenv("JWKS_URI", "https://example.com/jwks")
-	os.Setenv("JWT_ISSUER", "test-iss")
-	os.Setenv("JWT_AUDIENCE", "test-aud")
-	os.Setenv("SPA", "TRUE")
-	os.Setenv("WHITELIST_IP_RANGES", "10.0.0.0/24,198.5.5.3")
-	os.Setenv("CONTENT_TYPE", "application/octet-stream")
-	os.Setenv("CONTENT_DISPOSITION", "attachment")
+	oldLog, oldWriter := AccessLog, AccessLogWriter
+	var lw *logwriter.Writer
+	t.Run("setup", func(t *testing.T) {
+		old := Config
+		t.Cleanup(func() { Config = old })
+		keepAccessLog(t)
+		t.Setenv("DIRECTORY_LISTINGS", "1")
+		t.Setenv("ACCESS_LOG", "True")
+		t.Setenv("CONTENT_ENCODING", "f")
+		t.Setenv("CORS_MAX_AGE", "0")
+		t.Setenv("GET_ALL_PAGES_IN_DIR", "TRUE")
+		t.Setenv("MAX_IDLE_CONNECTIONS", "0")
+		t.Setenv("IDLE_CONNECTION_TIMEOUT", "60")
+		t.Setenv("DISABLE_COMPRESSION", "FALSE")
+		t.Setenv("HEALTHCHECK_PATH", "/healthz")
+		t.Setenv("METRICS_PATH", "/metrics")
+		t.Setenv("VERSION_PATH", "/version")
+		t.Setenv("INSECURE_TLS", "t")
+		t.Setenv("JWKS_URI", "https://example.com/jwks")
+		t.Setenv("JWT_ISSUER", "test-iss")
+		t.Setenv("JWT_AUDIENCE", "test-aud")
+		t.Setenv("SPA", "TRUE")
+		t.Setenv("WHITELIST_IP_RANGES", "10.0.0.0/24,198.5.5.3")
+		t.Setenv("CONTENT_TYPE", "application/octet-stream")
+		t.Setenv("CONTENT_DISPOSITION", "attachment")
 
-	Setup()
+		Setup()
+		lw = AccessLogWriter
 
-	expected := defaultConfig()
-	expected.DirectoryListing = true
-	expected.AccessLog = true
-	expected.ContentEncoding = false
-	expected.CorsMaxAge = 0
-	expected.AllPagesInDir = true
-	expected.MaxIdleConns = 0
-	expected.HealthCheckPath = "/healthz"
-	expected.MetricsPath = "/metrics"
-	expected.VersionPath = "/version"
-	expected.IdleConnTimeout = time.Duration(60) * time.Second
-	expected.DisableCompression = false
-	expected.InsecureTLS = true
-	expected.JwksURI = "https://example.com/jwks"
-	expected.JwtIssuer = "test-iss"
-	expected.JwtAudience = "test-aud"
-	expected.SPA = true
-	expected.WhiteListIPRanges = make([]*net.IPNet, 0, 2)
-	for _, subStr := range []string{"10.0.0.0/24", "198.5.5.3/32"} {
-		_, subnet, _ := net.ParseCIDR(subStr)
-		expected.WhiteListIPRanges = append(expected.WhiteListIPRanges, subnet)
+		expected := defaultConfig()
+		expected.DirectoryListing = true
+		expected.AccessLog = true
+		expected.ContentEncoding = false
+		expected.CorsMaxAge = 0
+		expected.AllPagesInDir = true
+		expected.MaxIdleConns = 0
+		expected.HealthCheckPath = "/healthz"
+		expected.MetricsPath = "/metrics"
+		expected.VersionPath = "/version"
+		expected.IdleConnTimeout = time.Duration(60) * time.Second
+		expected.DisableCompression = false
+		expected.InsecureTLS = true
+		expected.JwksURI = "https://example.com/jwks"
+		expected.JwtIssuer = "test-iss"
+		expected.JwtAudience = "test-aud"
+		expected.SPA = true
+		expected.WhiteListIPRanges = make([]*net.IPNet, 0, 2)
+		for _, subStr := range []string{"10.0.0.0/24", "198.5.5.3/32"} {
+			_, subnet, _ := net.ParseCIDR(subStr)
+			expected.WhiteListIPRanges = append(expected.WhiteListIPRanges, subnet)
+		}
+		expected.ContentType = "application/octet-stream"
+		expected.ContentDisposition = "attachment"
+
+		assert.Equal(t, expected, Config)
+	})
+	assert.Same(t, oldLog, AccessLog)
+	assert.Same(t, oldWriter, AccessLogWriter)
+	if assert.NotNil(t, lw) {
+		_, _ = lw.Write([]byte("late\n"))
+		assert.Equal(t, uint64(1), lw.Dropped())
 	}
-	expected.ContentType = "application/octet-stream"
-	expected.ContentDisposition = "attachment"
-
-	assert.Equal(t, expected, Config)
 }

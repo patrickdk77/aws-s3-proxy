@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -199,15 +200,20 @@ func Setup() {
 			log.Fatalf("%v", err)
 		}
 	}
+	if jwksURI := os.Getenv("JWKS_URI"); len(jwksURI) != 0 {
+		if u, perr := url.Parse(jwksURI); perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			log.Fatalf("[config] invalid JWKS_URI: want an http or https URL with a host")
+		}
+	}
 	usernames := []string{}
 	username := os.Getenv("BASIC_AUTH_USER")
 	if username != "" {
-		usernames = strings.Split(username, " ")
+		usernames = strings.Fields(username)
 	}
 	passwords := []string{}
 	password := os.Getenv("BASIC_AUTH_PASS")
 	if password != "" {
-		passwords = strings.Split(password, " ")
+		passwords = strings.Fields(password)
 	}
 
 	Config = &config{
@@ -315,6 +321,9 @@ func Setup() {
 func FlushAccessLog() {
 	if AccessLogWriter != nil {
 		_ = AccessLogWriter.Close()
+		if n := AccessLogWriter.Dropped(); n > 0 {
+			log.Printf("[config] access log dropped %d records in total", n)
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 
 const (
 	GetObjectAction     = "GetObject"
+	HeadObjectAction    = "HeadObject"
 	ListObjectAction    = "ListObject"
 	UnknownS3Error      = "UnknownS3Error"
 	DefaultResponseCode = "OK"
@@ -33,7 +34,8 @@ UpdateS3Reads receives the AWS error, action and source
 and updates the s3_http_requests_total custom metric
 */
 func UpdateS3Reads(err error, action, source string) {
-	if err == nil {
+	var ae smithy.APIError
+	if err == nil || (errors.As(err, &ae) && ae.ErrorCode() == "NotModified") {
 		S3Reads.WithLabelValues(
 			action,
 			DefaultResponseCode,
@@ -41,7 +43,6 @@ func UpdateS3Reads(err error, action, source string) {
 		).Inc()
 		return
 	}
-	var ae smithy.APIError
 	if errors.As(err, &ae) {
 		S3Reads.WithLabelValues(
 			action,

@@ -2,6 +2,7 @@ package http
 
 import (
 	"crypto/subtle"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -113,7 +114,7 @@ func WrapHandler(handler func(w http.ResponseWriter, r *http.Request)) http.Hand
 		}
 		// Auth with JWT
 		if (len(c.JwtUserField) > 0 || len(c.JwtSecretKey) > 0 || len(c.JwksURI) > 0) && !isValidJwt(r, ri) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="REALM"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="REALM"`)
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 			ri.status = http.StatusUnauthorized
 			accessLog(ri)
@@ -129,6 +130,16 @@ func WrapHandler(handler func(w http.ResponseWriter, r *http.Request)) http.Hand
 		// Handle HTTP requests
 		writer := &custom{Writer: w, ResponseWriter: w,
 			status: http.StatusOK, encoding: encoding}
+		defer func() {
+			if rec := recover(); rec != nil {
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					ri.status = writer.status
+					ri.size = writer.Written
+					accessLog(ri)
+				}
+				panic(rec)
+			}
+		}()
 		handler(writer, r)
 		_ = writer.Close()
 
@@ -229,12 +240,11 @@ func isValidJwt(r *http.Request, ri *ReqInfo) bool {
 	if len(config.Config.JwtHeader) > 0 {
 		reqToken = r.Header.Get(config.Config.JwtHeader)
 	} else {
-		splitToken := strings.Split(reqToken, "Bearer")
-		if len(splitToken) != 2 {
-			// Error: Bearer token not in proper format
+		scheme, rest, found := strings.Cut(reqToken, " ")
+		if !found || !strings.EqualFold(scheme, "Bearer") {
 			return value
 		}
-		reqToken = strings.TrimSpace(splitToken[1])
+		reqToken = strings.TrimSpace(rest)
 	}
 	if len(reqToken) < 1 {
 		return value
@@ -247,7 +257,7 @@ func isValidJwt(r *http.Request, ri *ReqInfo) bool {
 		}
 		keyfunc = jwks.Keyfunc
 	}
-	jwtOptions := []jwt.ParserOption{}
+	jwtOptions := []jwt.ParserOption{jwt.WithIssuedAt()}
 	if len(config.Config.JwtIssuer) > 0 {
 		jwtOptions = append(jwtOptions, jwt.WithIssuer(config.Config.JwtIssuer))
 	}
@@ -259,7 +269,7 @@ func isValidJwt(r *http.Request, ri *ReqInfo) bool {
 		return value
 	}
 	claims, _ := token.Claims.(jwt.MapClaims)
-	if len(config.Config.JwtUserField) > 0 {
+	if len(config.Config.JwtUserField) > 0 && (value || (err == nil && token.Valid)) {
 		if user, ok := claims[config.Config.JwtUserField].(string); ok {
 			ri.user = user
 		}
@@ -285,10 +295,15 @@ func accessLog(ri *ReqInfo) {
 			ri.host = "-"
 		}
 		config.AccessLog.Printf("%s %s - %s [%s] \"%s %s %s\" %d %d \"%s\" \"%s\" %.3f",
-			ri.host, ri.ip, ri.user,
-			ri.stime.Format("2006-01-02 15:04:05 -0000"),
-			ri.method, ri.uri, ri.proto,
-			ri.status, ri.size, ri.referer, ri.userAgent,
+			logSafe(ri.host), logSafe(ri.ip), logSafe(ri.user),
+			ri.stime.Format("2006-01-02 15:04:05 -0700"),
+			logSafe(ri.method), logSafe(ri.uri), logSafe(ri.proto),
+			ri.status, ri.size, logSafe(ri.referer), logSafe(ri.userAgent),
 			time.Since(ri.stime).Seconds())
 	}
+}
+
+func logSafe(s string) string {
+	q := strconv.Quote(s)
+	return q[1 : len(q)-1]
 }

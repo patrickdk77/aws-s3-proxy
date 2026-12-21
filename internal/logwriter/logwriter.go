@@ -24,6 +24,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -38,19 +39,28 @@ const (
 	batchBytes = 64 << 10
 )
 
+var closeWait = 5 * time.Second
+
 // Writer forwards records to an underlying io.Writer from a background
 // goroutine. It is safe for concurrent use.
 type Writer struct {
 	ch   chan []byte
 	stop chan struct{}
 	done chan struct{}
-	once sync.Once
 
-	// dropped counts records discarded because the queue was full.
-	// reported is the portion already announced in the output, and is
-	// only ever touched by the run goroutine.
-	dropped  atomic.Uint64
-	reported uint64
+	mu     sync.RWMutex
+	closed bool
+
+	// dropped counts records discarded because the queue was full,
+	// written after Close, or still unwritten when Close gave up.
+	// unwritten counts records queued but not yet written. reported
+	// is the portion of dropped already announced in the output, and
+	// batched the records in the batch being written; both are only
+	// ever touched by the run goroutine.
+	dropped   atomic.Uint64
+	unwritten atomic.Int64
+	reported  uint64
+	batched   int64
 }
 
 // New returns a Writer forwarding to w from a background goroutine.
@@ -77,25 +87,46 @@ func New(w io.Writer, queue int) *Writer {
 func (lw *Writer) Write(p []byte) (int, error) {
 	rec := make([]byte, len(p))
 	copy(rec, p)
+	lw.mu.RLock()
+	defer lw.mu.RUnlock()
+	if lw.closed {
+		lw.dropped.Add(1)
+		return len(p), nil
+	}
+	lw.unwritten.Add(1)
 	select {
 	case lw.ch <- rec:
 	default:
+		lw.unwritten.Add(-1)
 		lw.dropped.Add(1)
 	}
 	return len(p), nil
 }
 
-// Close flushes queued records and stops the background goroutine.
-// Writes after Close are dropped rather than panicking, since handlers
-// can still be in flight during shutdown.
+// Close flushes queued records and stops the background goroutine. It
+// waits at most closeWait for a stalled sink, then returns and counts
+// the records not yet written as dropped. Writes after Close are
+// counted as dropped rather than panicking, since handlers can still
+// be in flight during shutdown.
 func (lw *Writer) Close() error {
-	lw.once.Do(func() { close(lw.stop) })
-	<-lw.done
+	lw.mu.Lock()
+	if !lw.closed {
+		lw.closed = true
+		close(lw.stop)
+	}
+	lw.mu.Unlock()
+	select {
+	case <-lw.done:
+	case <-time.After(closeWait):
+		if n := lw.unwritten.Swap(0); n > 0 {
+			lw.dropped.Add(uint64(n))
+		}
+	}
 	return nil
 }
 
-// Dropped reports how many records have been discarded because the
-// queue was full.
+// Dropped reports how many records have been discarded: queue full,
+// written after Close, or not written before Close gave up.
 func (lw *Writer) Dropped() uint64 { return lw.dropped.Load() }
 
 func (lw *Writer) run(w io.Writer) {
@@ -104,18 +135,27 @@ func (lw *Writer) run(w io.Writer) {
 	for {
 		select {
 		case rec := <-lw.ch:
+			lw.batched = 1
 			buf = lw.batch(append(buf[:0], rec...))
-			_, _ = w.Write(buf)
+			lw.write(w, buf)
 		case <-lw.stop:
 			// Drain whatever is still queued so a graceful
 			// shutdown does not silently discard it.
-			buf = lw.batch(buf[:0])
-			if len(buf) > 0 {
-				_, _ = w.Write(buf)
+			for {
+				buf = lw.batch(buf[:0])
+				if len(buf) == 0 {
+					return
+				}
+				lw.write(w, buf)
 			}
-			return
 		}
 	}
+}
+
+func (lw *Writer) write(w io.Writer, buf []byte) {
+	_, _ = w.Write(buf)
+	lw.unwritten.Add(-lw.batched)
+	lw.batched = 0
 }
 
 // batch appends every record already queued, up to batchBytes, then a
@@ -125,6 +165,7 @@ func (lw *Writer) batch(buf []byte) []byte {
 		select {
 		case rec := <-lw.ch:
 			buf = append(buf, rec...)
+			lw.batched++
 		default:
 			return lw.appendDropped(buf)
 		}

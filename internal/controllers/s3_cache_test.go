@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -53,21 +54,7 @@ func (m *MockAWS) S3listObjects(ctx context.Context, bucket, prefix string) (*s3
 }
 
 func TestAwsS3_Caching(t *testing.T) {
-	// Setup
-	config.Config.AwsRegion = "us-east-1"
-	config.Config.S3Bucket = "bucket"
-	config.Config.S3KeyPrefix = ""
-	config.Config.CacheSize = 10 * 1024 * 1024
-	config.Config.CacheTTL = 1 * time.Minute
-	config.Config.CacheMaxFileSize = 1 * 1024 * 1024
-
-	mockAWS := new(MockAWS)
-	NewClientFunc = func(ctx context.Context, region *string) service.AWS {
-		return mockAWS
-	}
-	// Reset cache
-	httpCache = nil
-	cacheOnce = *new(sync.Once)
+	mockAWS := setupMock(t, 10*1024*1024)
 
 	// Test Case 1: Cache Miss
 	mockAWS.On("S3get", mock.Anything, "bucket", "/file.txt", noRange).Return(&s3.GetObjectOutput{
@@ -98,48 +85,32 @@ func TestAwsS3_Caching(t *testing.T) {
 }
 
 func TestAwsS3_CacheMaxAge(t *testing.T) {
-	// Setup
-	config.Config.AwsRegion = "us-east-1"
-	config.Config.S3Bucket = "bucket"
-	config.Config.S3KeyPrefix = ""
-	config.Config.CacheSize = 10 * 1024 * 1024
-	config.Config.CacheTTL = 1 * time.Minute
-	config.Config.CacheMaxFileSize = 1 * 1024 * 1024
+	mockAWS := setupMock(t, 10*1024*1024)
 
-	mockAWS := new(MockAWS)
-	NewClientFunc = func(ctx context.Context, region *string) service.AWS {
-		return mockAWS
-	}
-	// Reset cache
-	httpCache = nil
-	cacheOnce = *new(sync.Once)
-
-	// Response with Cache-Control: max-age=1
 	mockAWS.On("S3get", mock.Anything, "bucket", "/max-age.txt", noRange).Return(&s3.GetObjectOutput{
 		Body:          io.NopCloser(bytes.NewBufferString("expires quickly")),
 		ContentLength: aws.Int64(15),
 		ContentType:   aws.String("text/plain"),
-		CacheControl:  aws.String("max-age=1"),
+		CacheControl:  aws.String("max-age=30"),
 	}, nil).Once()
 
-	// 1. Initial Request (Cache Miss)
+	start := time.Now()
 	req, _ := http.NewRequest("GET", "/max-age.txt", nil)
 	rr := httptest.NewRecorder()
 	AwsS3(rr, req)
+	end := time.Now()
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, "expires quickly", rr.Body.String())
 
-	// 2. Immediate Request (Cache Hit)
-	req, _ = http.NewRequest("GET", "/max-age.txt", nil)
-	rr = httptest.NewRecorder()
-	AwsS3(rr, req)
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, "expires quickly", rr.Body.String())
+	item := httpCache.Get("/max-age.txt")
+	if !assert.NotNil(t, item) {
+		return
+	}
+	expires := item.Expires()
+	assert.False(t, expires.Before(start.Add(30*time.Second)))
+	assert.False(t, expires.After(end.Add(30*time.Second)))
 
-	// 3. Wait for expiry
-	time.Sleep(1100 * time.Millisecond)
-
-	// 4. Request after expiry (Cache Miss again)
+	item.Extend(-time.Second)
 	mockAWS.On("S3get", mock.Anything, "bucket", "/max-age.txt", noRange).Return(&s3.GetObjectOutput{
 		Body:          io.NopCloser(bytes.NewBufferString("new content")),
 		ContentLength: aws.Int64(11),
@@ -156,21 +127,7 @@ func TestAwsS3_CacheMaxAge(t *testing.T) {
 }
 
 func TestAwsS3_CacheHEAD(t *testing.T) {
-	// Setup
-	config.Config.AwsRegion = "us-east-1"
-	config.Config.S3Bucket = "bucket"
-	config.Config.S3KeyPrefix = ""
-	config.Config.CacheSize = 10 * 1024 * 1024
-	config.Config.CacheTTL = 1 * time.Minute
-	config.Config.CacheMaxFileSize = 1 * 1024 * 1024
-
-	mockAWS := new(MockAWS)
-	NewClientFunc = func(ctx context.Context, region *string) service.AWS {
-		return mockAWS
-	}
-	// Reset cache
-	httpCache = nil
-	cacheOnce = *new(sync.Once)
+	mockAWS := setupMock(t, 10*1024*1024)
 
 	// 1. Initial GET Request (Cache Miss)
 	mockAWS.On("S3get", mock.Anything, "bucket", "/head-cache.txt", noRange).Return(&s3.GetObjectOutput{
@@ -199,21 +156,7 @@ func TestAwsS3_CacheHEAD(t *testing.T) {
 }
 
 func TestAwsS3_CacheMaxFileSize(t *testing.T) {
-	// Setup
-	config.Config.AwsRegion = "us-east-1"
-	config.Config.S3Bucket = "bucket"
-	config.Config.S3KeyPrefix = ""
-	config.Config.CacheSize = 10 * 1024 * 1024
-	config.Config.CacheTTL = 1 * time.Minute
-	config.Config.CacheMaxFileSize = 1 * 1024 * 1024 // 10MB limit
-
-	mockAWS := new(MockAWS)
-	NewClientFunc = func(ctx context.Context, region *string) service.AWS {
-		return mockAWS
-	}
-	// Reset cache
-	httpCache = nil
-	cacheOnce = *new(sync.Once)
+	mockAWS := setupMock(t, 10*1024*1024)
 
 	// Create large content > 10MB
 	// ContentLength is what matters
@@ -244,4 +187,21 @@ func TestAwsS3_CacheMaxFileSize(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 
 	mockAWS.AssertExpectations(t)
+}
+
+func TestCacheTestsRestoreGlobals(t *testing.T) {
+	cfg := *config.Config
+	client := reflect.ValueOf(NewClientFunc).Pointer()
+	for _, f := range []func(*testing.T){TestAwsS3_Caching,
+		TestAwsS3_CacheMaxAge, TestAwsS3_CacheHEAD,
+		TestAwsS3_CacheMaxFileSize} {
+		t.Run("", f)
+		assert.Equal(t, cfg, *config.Config)
+		assert.Equal(t, client, reflect.ValueOf(NewClientFunc).Pointer())
+		assert.Nil(t, httpCache)
+		fresh := false
+		cacheOnce.Do(func() { fresh = true })
+		cacheOnce = sync.Once{}
+		assert.True(t, fresh)
+	}
 }

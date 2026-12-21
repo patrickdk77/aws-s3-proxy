@@ -29,6 +29,9 @@ var (
 
 func main() {
 	validateAwsConfigurations()
+	if len(config.Config.JwksURI) > 0 {
+		go func() { _, _ = service.JwksKeyfunc() }()
+	}
 
 	httpMux := http.NewServeMux()
 

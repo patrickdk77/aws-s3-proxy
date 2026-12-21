@@ -17,7 +17,7 @@ Environment Variables     | Description                                       | 
 ------------------------- | ------------------------------------------------- | -------- | -----------------
 AWS_S3_BUCKET             | The `S3 bucket` to be proxied with this app.      | *        |
 AWS_S3_KEY_PREFIX         | You can configure `S3 object key` prefix.         |          | -
-AWS_REGION                | The AWS `region` where the S3 bucket exists.      |          | us-east-1
+AWS_REGION                | The AWS `region` where the S3 bucket exists.      |          | Bucket region from S3, else us-east-1
 AWS_ACCESS_KEY_ID         | AWS `access key` for API access.                  |          | EC2 Instance Role
 AWS_SECRET_ACCESS_KEY     | AWS `secret key` for API access.                  |          | EC2 Instance Role
 AWS_API_ENDPOINT          | The endpoint for AWS API for local development.   |          | -
@@ -40,8 +40,8 @@ APP_HOST                  | The host name used to the listener                | 
 ACCESS_LOG                | Send access logs to /dev/stdout.                  |          | false
 FORWARDED_FOR             | Header that holds the client IP, e.g. X-Forwarded-For or Cf-Connecting-Ip. The proxy takes the last address in the header, the one your own load balancer appended. |          | -
 STRIP_PATH                | Strip path prefix.                                |          | -
-CONTENT_ENCODING          | Compress responses when the client accepts zstd, gzip or deflate. If it accepts several, the proxy picks zstd first, then gzip. The proxy compresses the first 128 KB as a test and sends the response compressed only if that saves at least 5%. It never compresses HEAD responses. |          | true
-HEALTHCHECK_PATH          | Health check path, e.g. /healthz. Fetches AWS_S3_KEY_PREFIX + path from S3. Returns 200 when S3 answers, even if the object is missing, and 500 when it does not. |          | -
+CONTENT_ENCODING          | Compress responses when the client accepts zstd, gzip or deflate. If it accepts several, the proxy picks zstd first, then gzip. The proxy compresses the first 128 KB as a test and sends the response compressed only if that saves at least 5%. A HEAD request for an object is never compressed. A HEAD request for a directory listing gets the same Content-Encoding header as the GET. |          | true
+HEALTHCHECK_PATH          | Health check path, e.g. /healthz. Fetches AWS_S3_KEY_PREFIX + path from S3. Returns 200 when S3 returns the object or answers NoSuchKey, and 500 for any other error. Without s3:ListBucket, S3 answers AccessDenied for a missing key, so create the object. |          | -
 HEALTHCHECKER_PATH        | Used by docker healthcheck script, if different from HEALTHCHECK_PATH |          | -
 METRICS_PATH              | Prometheus statistics /metrics                    |          | -
 VERSION_PATH              | version info of proxy /version                    |          | -
@@ -50,12 +50,12 @@ MAX_IDLE_CONNECTIONS      | Allowed number of idle connections to the S3 storage
 IDLE_CONNECTION_TIMEOUT   | Allowed timeout to the S3 storage.                |          | 10
 DISABLE_COMPRESSION       | If true will pass encoded content through as-is.  |          | true
 INSECURE_TLS              | If true it will skip cert checks                  |          | false
-JWKS_URI                  | Endpoint for fetching JWON Web Key Set. Takes precedence over JWT_SECRET_KEY | | -
-JWT_SECRET_KEY            | JSON Web Token secret key to authenticate requests |          | -
-JWT_ISSUER                | Expected issuer of JSON Web Token (`iss` claim)   |          | -
-JWT_AUDIENCE              | Expected audience of JSON Web Token (`aud` claim) |          | -
-JWT_USER_FIELD            | JSON Web Token field to put in username for logs  |          | -
-JWT_HEADER                | JSON Web Token header to use, instead of Authorization, aka Cf-Access-Jwt-Assertion |          | -
+JWKS_URI                  | URL of the JSON Web Key Set. Takes precedence over JWT_SECRET_KEY. The proxy exits at startup unless the value is an http or https URL with a host. It fetches the key set at startup and again every 5 minutes. | | -
+JWT_SECRET_KEY            | JSON Web Token secret key to authenticate requests. With this or JWKS_URI set, a token with no exp claim never expires. |          | -
+JWT_ISSUER                | Required issuer of JSON Web Token (`iss` claim). Checked only when JWT_SECRET_KEY or JWKS_URI is set. |          | -
+JWT_AUDIENCE              | Required audience of JSON Web Token (`aud` claim). Checked only when JWT_SECRET_KEY or JWKS_URI is set. With JWKS_URI and no JWT_AUDIENCE, any token signed by a key in that set passes, including tokens the identity provider issued for other applications that share the key set. |          | -
+JWT_USER_FIELD            | JSON Web Token field to put in username for logs. With JWT_SECRET_KEY or JWKS_URI set, the proxy takes the user only from a token that passes the signature, issuer, audience, exp, nbf and iat checks, and with neither set it reads the field without verifying the token. |          | -
+JWT_HEADER                | JSON Web Token header to use, instead of Authorization, aka Cf-Access-Jwt-Assertion. Set it when basic auth and JWT verification are both on, meaning BASIC_AUTH_USER and BASIC_AUTH_PASS plus JWT_SECRET_KEY or JWKS_URI. Without it both checks read Authorization, and no request can pass both. |          | -
 SPA                       | Single Page Application - If true server will return index document content on 404 error (like `try_files $uri $uri/ /index.html;` in nginx) |          | false
 WHITELIST_IP_RANGES       | Comma-separated list of IPs and IP ranges.       |          | -
 CONTENT_TYPE              | Override the default Content-Type response header |          | -
@@ -68,6 +68,10 @@ CACHE_SIZE                | Cache size in MB                                  | 
 CACHE_TTL                 | Cache time to live in seconds                     |          | 60
 CACHE_TTL_INDEX           | Cache time to live in seconds for index files     |          | 60
 CACHE_MAX_FILE_SIZE       | Max File size in MB to cache                      |          | CACHE_SIZE / 4
+
+GET and HEAD requests for objects pass If-Match, If-None-Match, If-Modified-Since and If-Unmodified-Since through to S3, which evaluates them and can answer 304 Not Modified or 412 Precondition Failed. The proxy joins repeated If-Match or If-None-Match lines into one comma-separated list. A request with any of these headers skips the object cache. Directory listings ignore these headers.
+
+S3 has no If-Range. When a request carries If-Range, the proxy ignores its Range header and returns the whole object with 200.
 
 
 ### 2. Run the application

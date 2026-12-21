@@ -151,6 +151,12 @@ func TestWriteAfterCloseDoesNotPanic(t *testing.T) {
 			t.Fatalf("Write after Close: %v", err)
 		}
 	}
+	if lw.Dropped() != 10 {
+		t.Errorf("dropped %d writes after Close, want 10", lw.Dropped())
+	}
+	if out.String() != "" {
+		t.Errorf("wrote %q after Close", out.String())
+	}
 }
 
 func TestCloseIsIdempotent(t *testing.T) {
