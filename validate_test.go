@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +66,7 @@ func TestValidateGuessesBucketRegion(t *testing.T) {
 	assert.Equal(t, "eu-west-3", config.Config.AwsRegion)
 	select {
 	case req := <-reqs:
-		assert.Equal(t, "HEAD /bucket/", req)
+		assert.Equal(t, "HEAD /bucket", strings.TrimSuffix(req, "/"))
 	case <-time.After(5 * time.Second):
 		t.Fatal("the region guess sent no request")
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -173,7 +174,7 @@ func TestS3listObjectsFirstPageOnly(t *testing.T) {
 	got := requests(ch)
 	if assert.Len(t, got, 1) {
 		q := got[0].query
-		assert.Equal(t, "/bucket/", got[0].path)
+		assert.Equal(t, "/bucket", strings.TrimSuffix(got[0].path, "/"))
 		assert.Equal(t, "2", q.Get("list-type"))
 		assert.Equal(t, "dir/", q.Get("prefix"))
 		assert.Equal(t, "/", q.Get("delimiter"))

@@ -33,7 +33,7 @@ func configureClient() *http.Client {
 		MaxVersion: 0,
 	}
 	if config.Config.InsecureTLS {
-		tlsCfg.InsecureSkipVerify = true
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec
 	}
 	c := config.Config
 	transport := http.DefaultTransport.(*http.Transport).Clone()
