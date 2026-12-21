@@ -16,11 +16,11 @@ ARG BUILD_GOOS
 RUN export GOPROXY=direct \
  && go mod download \
  && go mod verify \
- && CGO_ENABLED=0 go build \
+ && CGO_ENABLED=0 go build -trimpath -buildmode=pie \
     -ldflags "-s -w -X main.ver=${BUILD_VERSION} \
     -X main.commit=${BUILD_REF} \
     -X main.date=${BUILD_DATE}" -o /health ./healthcheck \
- && CGO_ENABLED=0 go build \
+ && CGO_ENABLED=0 go build -trimpath -buildmode=pie \
     -ldflags "-s -w -X main.ver=${BUILD_VERSION} \
     -X main.commit=${BUILD_REF} \
     -X main.date=${BUILD_DATE}" -o /app
@@ -30,6 +30,7 @@ RUN apk --no-cache add ca-certificates
 
 FROM scratch
 COPY --from=libs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=builder /lib/ld-musl-*.so.1 /lib/
 COPY --from=builder /health /health
 COPY --from=builder /app /aws-s3-proxy
 ENTRYPOINT ["/aws-s3-proxy"]

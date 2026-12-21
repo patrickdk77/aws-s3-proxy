@@ -13,7 +13,7 @@ export IMAGE_NAME=$(DOCKER_REPO):$(VER)
 
 all: buildx
 
-buildx:
+buildx: deps
 	docker buildx build --pull --push \
 		--platform linux/amd64,linux/arm64 \
 		--build-arg BUILD_GOOS=linux \
