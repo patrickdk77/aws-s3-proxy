@@ -6,7 +6,6 @@ LICENSE
 .git
 app
 dist/
-hooks
 docker-compose.yml
 docker-compose.override.yml
 
